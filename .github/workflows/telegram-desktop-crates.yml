@@ -258,6 +258,32 @@ jobs:
             echo "Pinned source revisions:"
             cat pins.env
 
+            # Read the Git submodule commit IDs from the exact Telegram tag.
+            # twidget and nova-safe are separate Rust inputs: twidget/rust has
+            # its own Cargo.lock, independent of tdesktop_rust and wallet-engine.
+            TDESKTOP_SOURCE="${BUILD}/tdesktop-source"
+            git init "${TDESKTOP_SOURCE}"
+            git -C "${TDESKTOP_SOURCE}" remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+            git -C "${TDESKTOP_SOURCE}" fetch --depth=1 origin "refs/tags/${TAG}"
+            git -C "${TDESKTOP_SOURCE}" checkout --detach FETCH_HEAD
+
+            get_gitlink_commit() {
+              local path="$1"
+              local entry mode object_type commit
+              entry="$(git -C "${TDESKTOP_SOURCE}" ls-tree HEAD -- "${path}")"
+              read -r mode object_type commit _ <<< "${entry}"
+              if [[ "${mode}" != "160000" || "${object_type}" != "commit" || ! "${commit}" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "ERROR: ${path} is not a pinned Git submodule in ${TAG}." >&2
+                return 1
+              fi
+              printf '%s\n' "${commit}"
+            }
+
+            TWIDGET_COMMIT="$(get_gitlink_commit Telegram/ThirdParty/twidget)"
+            NOVA_SAFE_COMMIT="$(get_gitlink_commit Telegram/ThirdParty/nova-safe)"
+            echo "twidget:   ${TWIDGET_COMMIT}"
+            echo "nova-safe: ${NOVA_SAFE_COMMIT}"
+
             # Fetch the exact patches repository snapshot used by the ebuild.
             PATCHES_ARCHIVE="${BUILD}/patches-${PATCHES_COMMIT:0:10}.tar.gz"
             curl -fL --retry 5 --retry-delay 2 \
@@ -308,6 +334,16 @@ jobs:
             fetch_git_repo tmarkdown \
               https://github.com/desktop-app/tmarkdown.git "${TMARKDOWN_COMMIT}"
 
+            # The widget helper is a third, independent Cargo workspace.
+            # Keep the same sibling layout expected by twidget/rust/Cargo.toml:
+            #   Telegram/ThirdParty/twidget
+            #   Telegram/ThirdParty/nova-safe
+            mkdir -p Telegram/ThirdParty
+            fetch_git_repo Telegram/ThirdParty/twidget \
+              https://github.com/TelegramMessenger/twidget.git "${TWIDGET_COMMIT}"
+            fetch_git_repo Telegram/ThirdParty/nova-safe \
+              https://github.com/TelegramMessenger/nova-safe.git "${NOVA_SAFE_COMMIT}"
+
             # Apply exactly the wallet-engine patch paired with the selected
             # desktop-app/patches commit, just as the Gentoo ebuild does.
             git -C wallet-engine apply --check ../patches/wallet-engine.patch
@@ -339,11 +375,19 @@ jobs:
               --manifest-path wallet-engine/bindgen/cpp/bindgen/Cargo.toml \
               > wallet-engine-bindgen-metadata.json
 
-            # Build the expected registry crate set from the exact same two
-            # lockfiles used by src_configure() in the Gentoo ebuild.
+            # This is the same separate workspace CMake builds from:
+            # Telegram/ThirdParty/twidget/rust/Cargo.toml. Its Cargo.lock
+            # contains registry dependencies used by Nova, including xsum.
+            cargo metadata --locked --format-version 1 \
+              --manifest-path Telegram/ThirdParty/twidget/rust/Cargo.toml \
+              > twidget-helper-metadata.json
+
+            # Build the expected registry crate set from every Cargo.lock
+            # consumed by the Gentoo build: umbrella, bindgen and twidget.
             python - \
               tdesktop_rust/Cargo.lock \
               wallet-engine/bindgen/cpp/Cargo.lock \
+              Telegram/ThirdParty/twidget/rust/Cargo.lock \
               > expected-crates.txt <<'PY'
           import sys
           import tomllib
@@ -375,8 +419,9 @@ jobs:
             EXPECTED="$(wc -l < expected-crates.txt | tr -d ' ')"
             echo "Expected distinct registry crates: ${EXPECTED}"
 
-            # Generate the offline vendor tarball from the exact ebuild
-            # manifests and lockfiles (umbrella + wallet-engine bindgen).
+            # Generate the offline vendor tarball from all three Rust
+            # workspaces built by the ebuild: umbrella, wallet bindgen,
+            # and Telegram's independent twidget helper workspace.
             pycargoebuild \
               --no-config \
               -f \
@@ -387,7 +432,8 @@ jobs:
               -o "${BUILD}/generated.ebuild" \
               --crate-tarball-path "${CRATE_TARBALL}" \
               tdesktop_rust \
-              wallet-engine/bindgen/cpp/bindgen
+              wallet-engine/bindgen/cpp/bindgen \
+              Telegram/ThirdParty/twidget/rust
 
             test -s "${CRATE_TARBALL}"
 
@@ -461,6 +507,8 @@ jobs:
               echo "- tinylid: \`${TINYLID_COMMIT}\`"
               echo "- tmath: \`${TMATH_COMMIT}\`"
               echo "- tmarkdown: \`${TMARKDOWN_COMMIT}\`"
+              echo "- twidget: \`${TWIDGET_COMMIT}\`"
+              echo "- nova-safe: \`${NOVA_SAFE_COMMIT}\`"
               echo "- upstream patches: \`${UPSTREAM_PATCHES_COMMIT}\`"
               echo "- patches used for this archive: \`${PATCHES_COMMIT}\`"
               echo
