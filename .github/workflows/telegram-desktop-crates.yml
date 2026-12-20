@@ -430,8 +430,10 @@ jobs:
             echo "Expected distinct registry crates: ${EXPECTED}"
 
             # Generate the offline vendor tarball from all three Rust
-            # workspaces built by the ebuild: umbrella, wallet bindgen,
-            # and Telegram's independent twidget helper workspace.
+            # projects built by the ebuild: umbrella, wallet bindgen, and
+            # the twidget_helper_ffi workspace member. pycargoebuild rejects
+            # a workspace root, but when given a member it walks upward to
+            # the shared workspace Cargo.lock and collects that full lockfile.
             pycargoebuild \
               --no-config \
               -f \
@@ -443,7 +445,7 @@ jobs:
               --crate-tarball-path "${CRATE_TARBALL}" \
               tdesktop_rust \
               wallet-engine/bindgen/cpp/bindgen \
-              Telegram/ThirdParty/twidget/rust
+              Telegram/ThirdParty/twidget/rust/crates/helper_ffi
 
             test -s "${CRATE_TARBALL}"
 
