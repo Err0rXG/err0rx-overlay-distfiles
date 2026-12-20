@@ -280,9 +280,11 @@ jobs:
             }
 
             TWIDGET_COMMIT="$(get_gitlink_commit Telegram/ThirdParty/twidget)"
+            WIDGET_SANDBOX_COMMIT="$(get_gitlink_commit Telegram/ThirdParty/widget-sandbox)"
             NOVA_SAFE_COMMIT="$(get_gitlink_commit Telegram/ThirdParty/nova-safe)"
-            echo "twidget:   ${TWIDGET_COMMIT}"
-            echo "nova-safe: ${NOVA_SAFE_COMMIT}"
+            echo "twidget:         ${TWIDGET_COMMIT}"
+            echo "widget-sandbox:  ${WIDGET_SANDBOX_COMMIT}"
+            echo "nova-safe:       ${NOVA_SAFE_COMMIT}"
 
             # Fetch the exact patches repository snapshot used by the ebuild.
             PATCHES_ARCHIVE="${BUILD}/patches-${PATCHES_COMMIT:0:10}.tar.gz"
@@ -341,8 +343,16 @@ jobs:
             mkdir -p Telegram/ThirdParty
             fetch_git_repo Telegram/ThirdParty/twidget \
               https://github.com/TelegramMessenger/twidget.git "${TWIDGET_COMMIT}"
+            fetch_git_repo Telegram/ThirdParty/widget-sandbox \
+              https://github.com/TelegramMessenger/widget-sandbox.git "${WIDGET_SANDBOX_COMMIT}"
             fetch_git_repo Telegram/ThirdParty/nova-safe \
               https://github.com/TelegramMessenger/nova-safe.git "${NOVA_SAFE_COMMIT}"
+
+            # twidget/rust has path dependencies into widget-sandbox. Fail
+            # here with a useful message if the pinned submodule checkout is
+            # missing or its expected Rust workspace layout changes.
+            test -s Telegram/ThirdParty/widget-sandbox/packages/rust/crates/json/Cargo.toml \
+              || { echo "ERROR: widget-sandbox Rust JSON crate manifest is missing." >&2; exit 1; }
 
             # Apply exactly the wallet-engine patch paired with the selected
             # desktop-app/patches commit, just as the Gentoo ebuild does.
@@ -508,6 +518,7 @@ jobs:
               echo "- tmath: \`${TMATH_COMMIT}\`"
               echo "- tmarkdown: \`${TMARKDOWN_COMMIT}\`"
               echo "- twidget: \`${TWIDGET_COMMIT}\`"
+              echo "- widget-sandbox: \`${WIDGET_SANDBOX_COMMIT}\`"
               echo "- nova-safe: \`${NOVA_SAFE_COMMIT}\`"
               echo "- upstream patches: \`${UPSTREAM_PATCHES_COMMIT}\`"
               echo "- patches used for this archive: \`${PATCHES_COMMIT}\`"
