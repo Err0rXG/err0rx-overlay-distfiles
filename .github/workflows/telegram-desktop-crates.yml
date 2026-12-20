@@ -1,8 +1,467 @@
+name: Telegram-Desktop Crate Distfiles
 
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Telegram Desktop version to process (example: 7.5.3). Leave empty to process all missing stable releases >= MIN_VERSION."
+        required: false
+        type: string
+      patches_commit:
+        description: "Optional full 40-character desktop-app/patches commit used by the ebuild. Leave empty to use the commit pinned by this version's prepare.py."
+        required: false
+        type: string
 
+  schedule:
+    - cron: "30 3 * * *"
 
-    
-  
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: telegramdesktop/tdesktop
+  DISTFILES_REPO: Err0rXG/err0rx-overlay-distfiles
+  PACKAGE: telegram-desktop
+  MIN_VERSION: "7.3.3"
+
+jobs:
+  crates:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ">=3.14"
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Telegram Desktop v7.5.3 pins Rust 1.96.1 in prepare.py.
+          rustup toolchain install 1.96.1 --profile minimal
+          rustup default 1.96.1
+
+          rustc --version
+          cargo --version
+
+      - name: Install crate tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python -m pip install --upgrade pip
+          python -m pip install portage 'pycargoebuild>=0.17.1'
+
+          python --version
+          pycargoebuild --help >/dev/null
+          echo "pycargoebuild is available."
+
+      - name: Determine releases to build
+        id: releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PATCHES_COMMIT: ${{ inputs.patches_commit }}
+        run: |
+          set -euo pipefail
+
+          WORKDIR="${RUNNER_TEMP}/work"
+          mkdir -p "${WORKDIR}"
+
+          version_ge() {
+            [[ "$(printf '%s\n' "$1" "$2" | sort -V | head -n1)" == "$2" ]]
+          }
+
+          INPUT_VERSION="${INPUT_VERSION#v}"
+
+          # A custom patches revision is meaningful only for one manually
+          # selected Telegram version; it must not be reused across releases.
+          if [[ -n "${INPUT_PATCHES_COMMIT}" ]]; then
+            if [[ -z "${INPUT_VERSION}" ]]; then
+              echo "A patches_commit override requires one explicit version input."
+              exit 1
+            fi
+            if [[ ! "${INPUT_PATCHES_COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "patches_commit must be a full 40-character lowercase commit SHA."
+              exit 1
+            fi
+          fi
+
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            if [[ ! "${INPUT_VERSION}" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+              echo "Invalid version: ${INPUT_VERSION}"
+              exit 1
+            fi
+
+            if ! version_ge "${INPUT_VERSION}" "${MIN_VERSION}"; then
+              echo "Requested version ${INPUT_VERSION} is below minimum ${MIN_VERSION}."
+              exit 1
+            fi
+
+            echo "Manual version requested: ${INPUT_VERSION}"
+            echo "versions=v${INPUT_VERSION}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "Minimum Telegram Desktop version: ${MIN_VERSION}"
+          echo "Checking upstream releases..."
+
+          gh api "repos/${UPSTREAM_REPO}/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+            { grep -E '^v[0-9]+(\.[0-9]+)+$' || true; } |
+            sort -Vu > "${WORKDIR}/all-upstream-releases.txt"
+
+          : > "${WORKDIR}/upstream-releases.txt"
+          while read -r TAG; do
+            [[ -n "${TAG}" ]] || continue
+            if version_ge "${TAG#v}" "${MIN_VERSION}"; then
+              echo "${TAG}" >> "${WORKDIR}/upstream-releases.txt"
+            fi
+          done < "${WORKDIR}/all-upstream-releases.txt"
+
+          if [[ ! -s "${WORKDIR}/upstream-releases.txt" ]]; then
+            echo "No stable upstream releases >= ${MIN_VERSION} found."
+            echo "versions=" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "Checking existing distfile releases..."
+          gh api --paginate \
+            "repos/${DISTFILES_REPO}/releases?per_page=100" \
+            --jq '.[].tag_name' |
+            { grep "^${PACKAGE}-[0-9]" || true; } |
+            sort -V > "${WORKDIR}/existing-releases.txt"
+
+          : > "${WORKDIR}/missing-releases.txt"
+          while read -r TAG; do
+            [[ -n "${TAG}" ]] || continue
+            RELEASE_TAG="${PACKAGE}-${TAG#v}"
+            if ! grep -Fxq "${RELEASE_TAG}" "${WORKDIR}/existing-releases.txt"; then
+              echo "${TAG}" >> "${WORKDIR}/missing-releases.txt"
+            fi
+          done < "${WORKDIR}/upstream-releases.txt"
+
+          echo "Upstream releases without a distfiles release:"
+          cat "${WORKDIR}/missing-releases.txt"
+
+          VERSIONS="$(paste -sd, "${WORKDIR}/missing-releases.txt")"
+          echo "versions=${VERSIONS}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build and publish crate tarballs
+        if: steps.releases.outputs.versions != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSIONS: ${{ steps.releases.outputs.versions }}
+          PATCHES_COMMIT_OVERRIDE: ${{ inputs.patches_commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORKDIR="${RUNNER_TEMP}/tdesktop"
+          mkdir -p "${WORKDIR}"
+
+          export CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=allow
+          export GIT_LFS_SKIP_SMUDGE=1
+
+          # pycargoebuild opens the Gentoo license mapping even when license
+          # output is not used. The GitHub runner does not have a Gentoo repo.
+          curl -fL --retry 5 --retry-delay 2 \
+            -o "${WORKDIR}/license-mapping.conf" \
+            "https://raw.githubusercontent.com/gentoo/gentoo/master/metadata/license-mapping.conf"
+
+          IFS=',' read -ra TAGS <<< "${VERSIONS}"
+
+          for TAG in "${TAGS[@]}"; do
+            [[ -n "${TAG}" ]] || continue
+
+            VERSION="${TAG#v}"
+            RELEASE_TAG="${PACKAGE}-${VERSION}"
+            BUILD="${WORKDIR}/${VERSION}"
+            DISTDIR="${BUILD}/dist"
+            CRATE_TARBALL="${DISTDIR}/${PACKAGE}-${VERSION}-crates.tar.xz"
+
+            echo
+            echo "============================================================"
+            echo "Telegram Desktop ${VERSION}"
+            echo "============================================================"
+
+            rm -rf "${BUILD}"
+            mkdir -p "${DISTDIR}"
+            cd "${BUILD}"
+
+            # Fetch the prepare.py belonging to this exact Telegram tag.
+            curl -fsSL --retry 5 --retry-delay 2 \
+              -o prepare.py \
+              "https://raw.githubusercontent.com/${UPSTREAM_REPO}/${TAG}/Telegram/build/prepare/prepare.py"
+
+            # Read the exact dependency pins and the patches commit from
+            # upstream's prepare.py, instead of maintaining duplicate pins.
+            python - prepare.py "${PATCHES_COMMIT_OVERRIDE}" > pins.env <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          source = Path(sys.argv[1]).read_text(encoding="utf-8")
+          override = sys.argv[2].strip()
+
+          names = {
+              "TLOTTIE_COMMIT": "tlottieRevision",
+              "WALLET_COMMIT": "walletEngineRevision",
+              "TINYASR_COMMIT": "tinyasrRevision",
+              "TINYLID_COMMIT": "tinylidRevision",
+              "TMATH_COMMIT": "tmathRevision",
+              "TMARKDOWN_COMMIT": "tmarkdownRevision",
+          }
+
+          values = {}
+          for output_name, source_name in names.items():
+              match = re.search(
+                  rf"(?m)^{re.escape(source_name)}\s*=\s*'([0-9a-f]{{40}})'\s*$",
+                  source,
+              )
+              if not match:
+                  raise SystemExit(f"Could not find full 40-character pin: {source_name}")
+              values[output_name] = match.group(1)
+
+          stage_start = source.find("stage('patches',")
+          if stage_start < 0:
+              raise SystemExit("Could not find upstream patches stage")
+
+          patch_matches = re.findall(
+              r"(?m)^\s*git checkout ([0-9a-f]{40})\s*$",
+              source[stage_start:],
+          )
+          if not patch_matches:
+              raise SystemExit("Could not extract upstream patches commit")
+
+          upstream_patches_commit = patch_matches[0]
+          if override:
+              if not re.fullmatch(r"[0-9a-f]{40}", override):
+                  raise SystemExit("patches_commit override must be a full 40-character lowercase commit SHA")
+              patches_commit = override
+          else:
+              patches_commit = upstream_patches_commit
+
+          values["PATCHES_COMMIT"] = patches_commit
+          values["UPSTREAM_PATCHES_COMMIT"] = upstream_patches_commit
+
+          for key, value in values.items():
+              print(f"{key}={value}")
+          PY
+
+            # Values are validated hexadecimal hashes produced by the parser.
+            source pins.env
+
+            echo "Pinned source revisions:"
+            cat pins.env
+
+            # Fetch the exact patches repository snapshot used by the ebuild.
+            PATCHES_ARCHIVE="${BUILD}/patches-${PATCHES_COMMIT:0:10}.tar.gz"
+            curl -fL --retry 5 --retry-delay 2 \
+              -o "${PATCHES_ARCHIVE}" \
+              "https://codeload.github.com/desktop-app/patches/tar.gz/${PATCHES_COMMIT}"
+            mkdir -p patches
+            tar -xzf "${PATCHES_ARCHIVE}" --strip-components=1 -C patches
+
+            test -s patches/wallet-engine.patch
+            test -s patches/tdesktop_rust/Cargo.toml
+            test -s patches/tdesktop_rust/Cargo.lock
+
+            # Fetch each dependency at the exact revision pinned by prepare.py.
+            fetch_git_repo() {
+              local directory="$1"
+              local repository="$2"
+              local revision="$3"
+              local sparse="${4:-no}"
+
+              rm -rf "${directory}"
+              git init "${directory}"
+              git -C "${directory}" remote add origin "${repository}"
+
+              if [[ "${sparse}" == "yes" ]]; then
+                git -C "${directory}" sparse-checkout init --cone
+                git -C "${directory}" sparse-checkout set include src
+              fi
+
+              git -C "${directory}" fetch --depth=1 --filter=blob:none origin "${revision}"
+              git -C "${directory}" checkout --detach FETCH_HEAD
+            }
+
+            fetch_git_repo tlottie \
+              https://github.com/dkaraush/tlottie.git "${TLOTTIE_COMMIT}"
+
+            fetch_git_repo wallet-engine \
+              https://github.com/i582/wallet-engine.git "${WALLET_COMMIT}"
+
+            fetch_git_repo tinyasr \
+              https://github.com/dkaraush/tinyasr.git "${TINYASR_COMMIT}" yes
+
+            fetch_git_repo tinylid \
+              https://github.com/dkaraush/tinylid.git "${TINYLID_COMMIT}"
+
+            fetch_git_repo tmath \
+              https://github.com/desktop-app/tmath.git "${TMATH_COMMIT}"
+
+            fetch_git_repo tmarkdown \
+              https://github.com/desktop-app/tmarkdown.git "${TMARKDOWN_COMMIT}"
+
+            # Apply exactly the wallet-engine patch paired with the selected
+            # desktop-app/patches commit, just as the Gentoo ebuild does.
+            git -C wallet-engine apply --check ../patches/wallet-engine.patch
+            git -C wallet-engine apply ../patches/wallet-engine.patch
+
+            # Recreate the same directory layout as the Gentoo ebuild:
+            # BUILD/{tdesktop_rust,tlottie,wallet-engine,tinyasr,...}.
+            mkdir -p tdesktop_rust/src
+            cp patches/tdesktop_rust/Cargo.toml tdesktop_rust/Cargo.toml
+            cp patches/tdesktop_rust/Cargo.lock tdesktop_rust/Cargo.lock
+
+            # Keep this export list in sync with the ebuild's src_prepare().
+            printf '%s\n' \
+              'pub use ::tinyasr;' \
+              'pub use ::tinylid;' \
+              'pub use ::tlottie;' \
+              'pub use ::tmarkdown_c;' \
+              'pub use ::tmath_c;' \
+              'pub use ::wallet_engine;' \
+              > tdesktop_rust/src/lib.rs
+
+            # Verify both locked Cargo projects resolve without changing their
+            # lockfiles. These commands also catch broken relative path deps.
+            cargo metadata --locked --format-version 1 \
+              --manifest-path tdesktop_rust/Cargo.toml \
+              > tdesktop-rust-metadata.json
+
+            cargo metadata --locked --format-version 1 \
+              --manifest-path wallet-engine/bindgen/cpp/bindgen/Cargo.toml \
+              > wallet-engine-bindgen-metadata.json
+
+            # Build the expected registry crate set from the exact same two
+            # lockfiles used by src_configure() in the Gentoo ebuild.
+            python - \
+              tdesktop_rust/Cargo.lock \
+              wallet-engine/bindgen/cpp/Cargo.lock \
+              > expected-crates.txt <<'PY'
+          import sys
+          import tomllib
+
+          crates = {}
+          for lock_path in sys.argv[1:]:
+              with open(lock_path, "rb") as lock_file:
+                  lock = tomllib.load(lock_file)
+
+              for package in lock["package"]:
+                  if not package.get("source", "").startswith("registry+"):
+                      continue
+
+                  name = package["name"]
+                  version = package["version"]
+                  checksum = package.get("checksum")
+                  if not checksum:
+                      raise SystemExit(f"Missing registry checksum: {name}@{version} in {lock_path}")
+
+                  crate_dir = f"{name}-{version}"
+                  previous = crates.setdefault(crate_dir, checksum)
+                  if previous != checksum:
+                      raise SystemExit(f"Conflicting checksums for {crate_dir}")
+
+          for crate_dir in sorted(crates):
+              print(f"{crate_dir}\t{crates[crate_dir]}")
+          PY
+
+            EXPECTED="$(wc -l < expected-crates.txt | tr -d ' ')"
+            echo "Expected distinct registry crates: ${EXPECTED}"
+
+            # Generate the offline vendor tarball from the exact ebuild
+            # manifests and lockfiles (umbrella + wallet-engine bindgen).
+            pycargoebuild \
+              --no-config \
+              -f \
+              -w \
+              -M \
+              -d "${DISTDIR}" \
+              -l "${WORKDIR}/license-mapping.conf" \
+              -o "${BUILD}/generated.ebuild" \
+              --crate-tarball-path "${CRATE_TARBALL}" \
+              tdesktop_rust \
+              wallet-engine/bindgen/cpp/bindgen
+
+            test -s "${CRATE_TARBALL}"
+
+            # Validate every crate directory and its registry checksum.
+            # A count-only check can miss a substituted or stale crate version.
+            python - "${CRATE_TARBALL}" expected-crates.txt <<'PY'
+          import json
+          import sys
+          import tarfile
+          from pathlib import PurePosixPath
+
+          archive_path, expected_path = sys.argv[1:]
+          expected = {}
+          with open(expected_path, encoding="utf-8") as file:
+              for line in file:
+                  crate_dir, checksum = line.rstrip("\n").split("\t", 1)
+                  expected[crate_dir] = checksum
+
+          actual = {}
+          with tarfile.open(archive_path, mode="r:xz") as archive:
+              for member in archive.getmembers():
+                  if not member.isfile() or PurePosixPath(member.name).name != ".cargo-checksum.json":
+                      continue
+
+                  crate_dir = PurePosixPath(member.name).parent.name
+                  data = archive.extractfile(member)
+                  if data is None:
+                      raise SystemExit(f"Cannot read checksum metadata: {member.name}")
+                  metadata = json.load(data)
+                  actual[crate_dir] = metadata.get("package")
+
+          missing = sorted(set(expected) - set(actual))
+          extra = sorted(set(actual) - set(expected))
+          wrong = sorted(
+              (crate, expected[crate], actual.get(crate))
+              for crate in set(expected) & set(actual)
+              if expected[crate] != actual.get(crate)
+          )
+
+          if missing or extra or wrong:
+              if missing:
+                  print("Missing crate directories:")
+                  print("\n".join(f"  {item}" for item in missing))
+              if extra:
+                  print("Unexpected crate directories:")
+                  print("\n".join(f"  {item}" for item in extra))
+              if wrong:
+                  print("Checksum mismatches:")
+                  for crate, wanted, found in wrong:
+                      print(f"  {crate}: lockfile={wanted}, archive={found}")
+              raise SystemExit("Crate archive does not exactly match the Cargo.lock files")
+
+          print(f"Verified {len(expected)} exact crate versions and checksums.")
+          PY
+
+            sha256sum "${CRATE_TARBALL}" | tee "${BUILD}/crate-tarball.sha256"
+            ls -lh "${CRATE_TARBALL}"
+
+            # Preserve the pins and a machine-readable crate inventory in the
+            # release notes, so the published distfile can be audited later.
+            {
+              echo "Cargo crate tarball for Telegram Desktop ${VERSION}."
+              echo
+              echo "Verified registry crates: ${EXPECTED}"
+              echo
+              echo "Upstream prepare.py pins:"
+              echo
+              echo "- tlottie: \`${TLOTTIE_COMMIT}\`"
+              echo "- wallet-engine: \`${WALLET_COMMIT}\`"
+              echo "- tinyasr: \`${TINYASR_COMMIT}\`"
+              echo "- tinylid: \`${TINYLID_COMMIT}\`"
+              echo "- tmath: \`${TMATH_COMMIT}\`"
+              echo "- tmarkdown: \`${TMARKDOWN_COMMIT}\`"
+              echo "- upstream patches: \`${UPSTREAM_PATCHES_COMMIT}\`"
               echo "- patches used for this archive: \`${PATCHES_COMMIT}\`"
               echo
               echo "SHA-256:"
@@ -54,4 +513,3 @@
         if: steps.releases.outputs.versions == ''
         shell: bash
         run: echo "No missing Telegram Desktop releases >= ${MIN_VERSION}."
-
